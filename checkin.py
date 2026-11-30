@@ -21,7 +21,7 @@ from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
 from utils.anyrouter import DOMAIN as ANYROUTER_DOMAIN
-from utils.anyrouter import check_in_with_browser
+from utils.anyrouter import CheckinResult, check_in_with_browser
 from utils.browser import (
 	BrowserLoginResult,
 	has_session_cookie,
@@ -44,6 +44,7 @@ from utils.proxy import get_playwright_proxy, get_proxy_server
 load_dotenv()
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
+RETRY_DELAYS_SECONDS = (600, 600)
 
 
 def load_balance_hash():
@@ -358,7 +359,7 @@ def format_check_in_notification(detail: dict) -> str:
 	return '\n'.join(lines)
 
 
-async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
+async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig) -> CheckinResult:
 	"""为单个账号执行签到操作"""
 	account_name = account.get_display_name(account_index)
 	print(f'\n[PROCESSING] Starting to process {account_name}')
@@ -366,19 +367,21 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	provider_config = app_config.get_provider(account.provider)
 	if not provider_config:
 		print(f'[FAILED] {account_name}: Provider "{account.provider}" not found in configuration')
-		return False, None, None
+		return CheckinResult(False)
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
 	if provider_config.domain.rstrip('/') == ANYROUTER_DOMAIN:
 		if not account.email or not account.password:
 			print('[FAILED] AnyRouter: The new sign-in form requires email and password')
-			return False, None, None
+			return CheckinResult(False)
 		settings = load_browser_login_settings(account_name, account.provider)
-		success, before, after = await check_in_with_browser(
+		result = await check_in_with_browser(
 			account.email, account.password, headless=settings.headless, timeout_ms=settings.wait_timeout_ms
 		)
-		return success, summarize_balance(before), summarize_balance(after)
+		return CheckinResult(
+			result.success, summarize_balance(result.before), summarize_balance(result.after), result.retryable
+		)
 
 	# 邮箱密码优先
 	all_cookies = None
@@ -400,27 +403,29 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			auth_method = 'email/password'
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
-			return False, None, None
+			return CheckinResult(False)
 	else:
 		user_cookies = parse_cookies(account.cookies)
 		if not user_cookies:
 			print(f'[FAILED] {account_name}: Invalid configuration format')
-			return False, None, None
+			return CheckinResult(False)
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
 	if not all_cookies:
-		return False, None, None
+		return CheckinResult(False)
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
 
-	return run_check_in_requests(
-		all_cookies,
-		account,
-		account_name,
-		provider_config,
-		api_user_override=resolved_api_user,
-		use_proxy=provider_config.use_proxy,
+	return CheckinResult(
+		*run_check_in_requests(
+			all_cookies,
+			account,
+			account_name,
+			provider_config,
+			api_user_override=resolved_api_user,
+			use_proxy=provider_config.use_proxy,
+		)
 	)
 
 
@@ -491,6 +496,28 @@ def run_check_in_requests(
 		return False, None, None
 
 
+async def check_in_accounts(accounts: list[AccountConfig], app_config: AppConfig) -> dict[int, CheckinResult]:
+	"""Retry only accounts with a temporary failure, within the same group run."""
+	results: dict[int, CheckinResult] = {}
+	pending = list(enumerate(accounts))
+	for delay in (0, *RETRY_DELAYS_SECONDS):
+		if not pending:
+			break
+		if delay:
+			print(f'[RETRY] Waiting {delay // 60} minutes before retrying {len(pending)} account(s)')
+			await asyncio.sleep(delay)
+		for index, account in pending:
+			try:
+				results[index] = await check_in_account(account, index, app_config)
+			except Exception as error:
+				print(f'[FAILED] {account.get_display_name(index)}: {type(error).__name__}')
+				results[index] = CheckinResult(False)
+		pending = [
+			(index, account) for index, account in pending if not results[index].success and results[index].retryable
+		]
+	return results
+
+
 async def main(test_account: str | None = None):
 	"""主函数"""
 	if is_debug_enabled():
@@ -532,8 +559,8 @@ async def main(test_account: str | None = None):
 		if not selected_provider or selected_provider.domain.rstrip('/') != ANYROUTER_DOMAIN:
 			print('[FAILED] Single-account test requires an AnyRouter account')
 			sys.exit(1)
-		success, _, _ = await check_in_account(account, index, app_config)
-		sys.exit(0 if success else 1)
+		result = await check_in_account(account, index, app_config)
+		sys.exit(0 if result.success else 1)
 
 	print(f'[INFO] Found {len(accounts)} account configurations')
 
@@ -546,11 +573,12 @@ async def main(test_account: str | None = None):
 	account_check_in_details = {}
 	need_notify = False
 	balance_changed = False
+	results = await check_in_accounts(accounts, app_config)
 
 	for i, account in enumerate(accounts):
 		account_key = f'account_{i + 1}'
 		try:
-			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)
+			success, user_info_before, user_info_after, _ = results[i]
 			if success:
 				success_count += 1
 
@@ -669,7 +697,7 @@ async def main(test_account: str | None = None):
 	else:
 		print('[INFO] All accounts successful and no balance changes detected, notification skipped')
 
-	sys.exit(0 if success_count > 0 else 1)
+	sys.exit(0 if success_count == total_count else 1)
 
 
 def run_main():

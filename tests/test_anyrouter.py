@@ -7,8 +7,8 @@ import pytest
 from playwright.async_api import async_playwright
 
 import checkin
-from utils.anyrouter import check_in_on_page
-from utils.config import AccountConfig
+from utils.anyrouter import CheckinResult, check_in_on_page
+from utils.config import AccountConfig, AppConfig
 
 MOCK_DOMAIN = 'https://anyrouter.test'
 
@@ -50,16 +50,18 @@ updateStatus()
 
 
 @pytest.mark.parametrize(
-	('mode', 'success_expected', 'posts_expected'),
+	('mode', 'success_expected', 'posts_expected', 'retry_expected'),
 	[
-		('available', True, 1),
-		('already checked', True, 0),
-		('disabled', False, 0),
-		('rejected', False, 1),
-		('login rejected', False, 0),
+		('available', True, 1, False),
+		('already checked', True, 0, False),
+		('disabled', False, 0, False),
+		('rejected', False, 1, False),
+		('rate limited', False, 1, False),
+		('upstream unavailable', False, 1, True),
+		('login rejected', False, 0, False),
 	],
 )
-async def test_new_checkin_against_mock_website(mode, success_expected, posts_expected):
+async def test_new_checkin_against_mock_website(mode, success_expected, posts_expected, retry_expected):
 	async with async_playwright() as playwright:
 		channel = os.getenv('CHECKIN_TEST_BROWSER_CHANNEL')
 		if not channel and not Path(playwright.chromium.executable_path).exists():
@@ -87,10 +89,9 @@ async def test_new_checkin_against_mock_website(mode, success_expected, posts_ex
 			elif url.path == '/api/user/checkin' and authenticated:
 				if route.request.method == 'POST':
 					posts += 1
-					checked = mode != 'rejected'
-					await route.fulfill(
-						status=200 if checked else 403, json={'success': checked, 'data': {'quota_awarded': 10}}
-					)
+					status = {'rejected': 403, 'rate limited': 429, 'upstream unavailable': 503}.get(mode, 200)
+					checked = status == 200
+					await route.fulfill(status=status, json={'success': checked, 'data': {'quota_awarded': 10}})
 				else:
 					data = {'enabled': mode != 'disabled', 'stats': {'checked_in_today': checked}}
 					await route.fulfill(json={'success': True, 'data': data})
@@ -99,12 +100,15 @@ async def test_new_checkin_against_mock_website(mode, success_expected, posts_ex
 
 		try:
 			await page.route('**/*', route_mock)
-			success, before, after = await check_in_on_page(page, MOCK_DOMAIN, 'dummy@example.test', 'dummy', 3_000)
+			success, before, after, retryable = await check_in_on_page(
+				page, MOCK_DOMAIN, 'dummy@example.test', 'dummy', 3_000
+			)
 		finally:
 			await browser.close()
 
 	assert success is success_expected
 	assert posts == posts_expected
+	assert retryable is retry_expected
 	if mode == 'available':
 		assert before is not None
 		assert after is not None
@@ -123,7 +127,7 @@ async def test_single_account_requires_an_exact_unique_match(monkeypatch, name, 
 	monkeypatch.setattr(
 		checkin.notify, 'push_message', lambda *args, **kwargs: pytest.fail('Test mode must not notify')
 	)
-	run = AsyncMock(return_value=(True, None, None))
+	run = AsyncMock(return_value=CheckinResult(True))
 	monkeypatch.setattr(checkin, 'check_in_account', run)
 
 	with pytest.raises(SystemExit) as exit_info:
@@ -133,3 +137,29 @@ async def test_single_account_requires_an_exact_unique_match(monkeypatch, name, 
 	assert run.await_count == calls
 	if calls:
 		assert run.call_args.args[0] is accounts[1]
+
+
+async def test_daily_retry_only_revisits_temporary_failures(monkeypatch):
+	accounts = [AccountConfig(None, name=name) for name in ('done', 'recovering', 'blocked', 'still down')]
+	calls = []
+	temporary_failure = CheckinResult(False, retryable=True)
+	responses = [
+		iter([CheckinResult(True)]),
+		iter([temporary_failure, CheckinResult(True)]),
+		iter([CheckinResult(False)]),
+		iter([temporary_failure, temporary_failure, temporary_failure]),
+	]
+
+	async def attempt(account, index, config):
+		assert account is accounts[index]
+		calls.append(index)
+		return next(responses[index])
+
+	sleep = AsyncMock()
+	monkeypatch.setattr(checkin.asyncio, 'sleep', sleep)
+	monkeypatch.setattr(checkin, 'check_in_account', attempt)
+	results = await checkin.check_in_accounts(accounts, AppConfig({}))
+
+	assert calls == [0, 1, 2, 3, 1, 3, 3]
+	assert [results[i].success for i in range(len(accounts))] == [True, True, False, False]
+	assert [call.args[0] for call in sleep.await_args_list] == [600, 600]
