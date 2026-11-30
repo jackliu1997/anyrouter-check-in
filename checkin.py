@@ -3,6 +3,7 @@
 AnyRouter.top 自动签到脚本
 """
 
+import argparse
 import asyncio
 import hashlib
 import json
@@ -19,6 +20,8 @@ import httpx
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
+from utils.anyrouter import DOMAIN as ANYROUTER_DOMAIN
+from utils.anyrouter import check_in_with_browser
 from utils.browser import (
 	BrowserLoginResult,
 	has_session_cookie,
@@ -234,6 +237,19 @@ async def login_with_credentials(
 		return None
 
 
+def summarize_balance(user_data: dict | None) -> dict | None:
+	if user_data is None:
+		return None
+	quota = round(user_data.get('quota', 0) / 500000, 2)
+	used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
+	return {
+		'success': True,
+		'quota': quota,
+		'used_quota': used_quota,
+		'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
+	}
+
+
 def get_user_info(client, headers, user_info_url: str):
 	"""获取用户信息"""
 	try:
@@ -242,15 +258,7 @@ def get_user_info(client, headers, user_info_url: str):
 		if response.status_code == 200:
 			data = response.json()
 			if data.get('success'):
-				user_data = data.get('data', {})
-				quota = round(user_data.get('quota', 0) / 500000, 2)
-				used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
-				return {
-					'success': True,
-					'quota': quota,
-					'used_quota': used_quota,
-					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
-				}
+				return summarize_balance(data.get('data', {}))
 		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
 	except Exception as e:
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
@@ -361,6 +369,16 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		return False, None, None
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
+
+	if provider_config.domain.rstrip('/') == ANYROUTER_DOMAIN:
+		if not account.email or not account.password:
+			print('[FAILED] AnyRouter: The new sign-in form requires email and password')
+			return False, None, None
+		settings = load_browser_login_settings(account_name, account.provider)
+		success, before, after = await check_in_with_browser(
+			account.email, account.password, headless=settings.headless, timeout_ms=settings.wait_timeout_ms
+		)
+		return success, summarize_balance(before), summarize_balance(after)
 
 	# 邮箱密码优先
 	all_cookies = None
@@ -473,7 +491,7 @@ def run_check_in_requests(
 		return False, None, None
 
 
-async def main():
+async def main(test_account: str | None = None):
 	"""主函数"""
 	if is_debug_enabled():
 		print('[INFO] DEBUG_MODE enabled')
@@ -498,8 +516,24 @@ async def main():
 	if not accounts:
 		error_msg = '[FAILED] Unable to load account configuration, program exits'
 		print(error_msg)
-		notify.push_message('AnyRouter Check-in Alert', error_msg, msg_type='text')
+		if test_account is None:
+			notify.push_message('AnyRouter Check-in Alert', error_msg, msg_type='text')
 		sys.exit(1)
+
+	if test_account is not None:
+		matches = [
+			(index, account) for index, account in enumerate(accounts) if test_account and account.name == test_account
+		]
+		if len(matches) != 1:
+			print('[FAILED] Single-account test requires exactly one account matching the supplied name')
+			sys.exit(1)
+		index, account = matches[0]
+		selected_provider = app_config.get_provider(account.provider)
+		if not selected_provider or selected_provider.domain.rstrip('/') != ANYROUTER_DOMAIN:
+			print('[FAILED] Single-account test requires an AnyRouter account')
+			sys.exit(1)
+		success, _, _ = await check_in_account(account, index, app_config)
+		sys.exit(0 if success else 1)
 
 	print(f'[INFO] Found {len(accounts)} account configurations')
 
@@ -640,8 +674,13 @@ async def main():
 
 def run_main():
 	"""运行主函数的包装函数"""
+	parser = argparse.ArgumentParser()
+	parser.add_argument(
+		'--test-account', help='Run only the account with this exact name; skip balance cache and notifications'
+	)
+	args = parser.parse_args()
 	try:
-		asyncio.run(main())
+		asyncio.run(main(args.test_account))
 	except KeyboardInterrupt:
 		print('\n[WARNING] Program interrupted by user')
 		sys.exit(1)

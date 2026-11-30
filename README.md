@@ -30,14 +30,16 @@
 
 ### 2. 获取账号信息
 
-对于每个需要签到的账号，你需要获取：(可借助 [在线 Secrets 配置生成器](https://millylee.github.io/anyrouter-check-in/))
+AnyRouter（`anyrouter.top`）使用账号的邮箱或用户名和密码，在浏览器中登录后点击个人资料页的「立即签到」。在 GitHub Secret 中配置 `email` 和 `password`，可用 `name` 为账号命名，供单账号试跑选择。
+
+如果为其他服务商配置 Cookie 登录，需要准备以下信息：
 
 1. **Cookies**: 用于身份验证
 2. **API User**: 用于请求头的 new-api-user 参数（自己配置其它平台时该值需要注意匹配）
 
 #### 获取 Cookies：
 
-1. 打开浏览器，访问 https://anyrouter.top/
+1. 打开浏览器，访问对应服务商的网站
 2. 登录你的账户
 3. 打开开发者工具 (F12)
 4. 切换到 "Application" 或 "存储" 选项卡
@@ -115,7 +117,9 @@
 
 1. 在 "Actions" 选项卡中，点击 "AnyRouter 自动签到"
 2. 点击 "Run workflow" 按钮
-3. 确认运行
+3. 填写 `test_group`（1、2 或 3）和与账号配置完全匹配的 `test_account`，然后运行
+
+试跑只执行选定的 AnyRouter 账号，不读取或写入余额缓存，也不发送通知。主分支将这两项留空时执行原有的分组签到，其他分支必须指定单个账号。
 
 ![运行结果](./assets/check-in.png)
 
@@ -141,16 +145,14 @@
 ```json
 [
   {
-    "cookies": {
-      "session": "abc123session"
-    },
-    "api_user": "user123"
+    "name": "账号1",
+    "email": "account1@example.com",
+    "password": "account1_password"
   },
   {
-    "cookies": {
-      "session": "xyz789session"
-    },
-    "api_user": "user456"
+    "name": "账号2",
+    "email": "account2@example.com",
+    "password": "account2_password"
   }
 ]
 ```
@@ -164,10 +166,8 @@
   {
     "name": "AnyRouter 主账号",
     "provider": "anyrouter",
-    "cookies": {
-      "session": "abc123session"
-    },
-    "api_user": "user123"
+    "email": "account1@example.com",
+    "password": "account1_password"
   },
   {
     "name": "AgentRouter 备用",
@@ -258,8 +258,7 @@
 **内置配置说明**：
 
 - `anyrouter`：
-  - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+  - `anyrouter.top` 使用 Chromium 登录，再点击个人资料页的「立即签到」
 - `agentrouter`：
   - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
   - `sign_in_path: null`（查询用户信息时自动签到）
@@ -359,7 +358,10 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 # 安装所有依赖
 uv sync --dev
 
-# 安装 CloakBrowser 浏览器
+# 安装 AnyRouter 使用的 Chromium
+uv run playwright install chromium
+
+# 其他服务商如需使用 CloakBrowser
 uv run python -m cloakbrowser install
 # 如需使用本地浏览器，可设置 CLOAKBROWSER_BINARY_PATH=/path/to/browser
 
@@ -379,8 +381,8 @@ uv run checkin.py
 ```bash
 uv sync --dev
 
-# 浏览器相关测试或本地登录可安装 CloakBrowser，或设置 CLOAKBROWSER_BINARY_PATH 指向本地浏览器
-uv run python -m cloakbrowser install
+# 安装模拟签到页面所用的 Chromium
+uv run playwright install chromium
 
 # 运行测试
 uv run pytest tests/

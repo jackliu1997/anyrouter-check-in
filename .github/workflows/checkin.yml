@@ -7,6 +7,14 @@ on:
         required: false
         default: false
         type: boolean
+      test_group:
+        description: 单账号试跑分组（1、2 或 3）
+        required: false
+        type: string
+      test_account:
+        description: 单账号试跑的账号名称（必须完全匹配）
+        required: false
+        type: string
 
 jobs:
   checkin:
@@ -16,18 +24,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - group: 1
-            accounts_secret: ANYROUTER_ACCOUNTS_1
-          - group: 2
-            accounts_secret: ANYROUTER_ACCOUNTS_2
-          - group: 3
-            accounts_secret: ANYROUTER_ACCOUNTS_3
+        group: ${{ fromJSON(inputs.test_group == '1' && '[1]' || inputs.test_group == '2' && '[2]' || inputs.test_group == '3' && '[3]' || '[1,2,3]') }}
     env:
       PYTHONIOENCODING: utf-8
       PYTHONUNBUFFERED: 1
-      DEBUG_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.debug == 'true' && 'true' || 'false' }}
+      DEBUG_MODE: ${{ inputs.debug && inputs.test_group == '' && 'true' || 'false' }}
     steps:
+    - name: 校验单账号试跑参数
+      env:
+        TEST_GROUP: ${{ inputs.test_group }}
+        TEST_ACCOUNT: ${{ inputs.test_account }}
+      run: |
+        if [[ "$GITHUB_REF_NAME" != main || -n "$TEST_GROUP" || -n "$TEST_ACCOUNT" ]]; then
+          if [[ ! "$TEST_GROUP" =~ ^[123]$ || ! "$TEST_ACCOUNT" =~ [^[:space:]] ]]; then
+            echo "单账号试跑必须同时指定 1–3 中的分组和准确的账号名"
+            exit 1
+          fi
+        fi
+
     - uses: actions/checkout@v6
 
     - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
@@ -58,7 +72,11 @@ jobs:
         sudo apt-get install -y xvfb fonts-noto-color-emoji fonts-freefont-ttf fonts-unifont \
           fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf
 
+    - name: 安装 Chromium
+      run: uv run --frozen playwright install --with-deps chromium
+
     - name: 缓存 CloakBrowser 二进制
+      if: inputs.test_group == ''
       uses: actions/cache@v5
       id: cloakbrowser-cache
       with:
@@ -68,11 +86,13 @@ jobs:
           ${{ runner.os }}-cloakbrowser-
 
     - name: 安装 CloakBrowser
+      if: inputs.test_group == ''
       run: |
         uv run python -m cloakbrowser install
         echo "✅ CloakBrowser 安装完成"
 
     - name: 恢复余额历史缓存
+      if: inputs.test_group == ''
       uses: actions/cache@v5
       with:
         path: balance_hash.txt
@@ -82,6 +102,7 @@ jobs:
           balance-hash-group-${{ matrix.group }}-
 
     - name: 恢复浏览器 Profile 缓存
+      if: inputs.test_group == ''
       uses: actions/cache@v5
       with:
         path: .browser_profiles
@@ -90,6 +111,7 @@ jobs:
           browser-profiles-${{ runner.os }}-group-${{ matrix.group }}-
 
     - name: 配置代理
+      if: inputs.test_group == ''
       env:
         PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
         PROXY_TEST_URL: https://www.google.com/generate_204
@@ -98,12 +120,13 @@ jobs:
       run: bash scripts/setup_mihomo_proxy.sh
 
     - name: 执行签到（分组 ${{ matrix.group }}）
+      if: inputs.test_group == ''
       env:
         DEBUG_MODE: ${{ env.DEBUG_MODE }}
         CHECKIN_HEADLESS: false
         CHECKIN_HUMANIZE: true
         CHECKIN_WAIT_TIMEOUT_MS: 120000
-        ANYROUTER_ACCOUNTS: ${{ secrets[matrix.accounts_secret] }}
+        ANYROUTER_ACCOUNTS: ${{ secrets[format('ANYROUTER_ACCOUNTS_{0}', matrix.group)] }}
         PROVIDERS: ${{ secrets.PROVIDERS }}
         DINGDING_WEBHOOK: ${{ secrets.DINGDING_WEBHOOK }}
         EMAIL_USER: ${{ secrets.EMAIL_USER }}
@@ -125,6 +148,14 @@ jobs:
       run: |
         xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
 
+    - name: 单账号试跑
+      if: inputs.test_group != ''
+      env:
+        ANYROUTER_ACCOUNTS: ${{ secrets[format('ANYROUTER_ACCOUNTS_{0}', matrix.group)] }}
+        PROVIDERS: ${{ secrets.PROVIDERS }}
+        TEST_ACCOUNT: ${{ inputs.test_account }}
+      run: uv run --frozen checkin.py --test-account "$TEST_ACCOUNT"
+
     - name: 上传调试截图
       if: always() && env.DEBUG_MODE == 'true'
       env:
@@ -139,7 +170,7 @@ jobs:
         retention-days: 14
 
     - name: 停止代理
-      if: always()
+      if: always() && inputs.test_group == ''
       run: bash scripts/stop_mihomo_proxy.sh
 
     - name: 执行结果
