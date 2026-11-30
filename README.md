@@ -56,9 +56,7 @@ AnyRouter（`anyrouter.top`）使用账号的邮箱或用户名和密码，在�
 2. 在左侧菜单中找到 "Environments" -> "New environment"
 3. 新建一个名为 `production` 的环境
 4. 点击新建的 `production` 环境进入环境配置页
-5. 点击 "Add environment secret" 创建 secret：
-   - Name: `ANYROUTER_ACCOUNTS`
-   - Value: 你的多账号配置数据
+5. 在 `production` 中配置 `ANYROUTER_ACCOUNTS_1`、`ANYROUTER_ACCOUNTS_2`、`ANYROUTER_ACCOUNTS_3`，依次保存 4、4、3 个账号的 JSON 数组。
 
 ### 4. 多账号配置格式
 
@@ -119,13 +117,14 @@ AnyRouter（`anyrouter.top`）使用账号的邮箱或用户名和密码，在�
 2. 点击 "Run workflow" 按钮
 3. 填写 `test_group`（1、2 或 3）和与账号配置完全匹配的 `test_account`，然后运行
 
-试跑只执行选定的 AnyRouter 账号，不读取或写入余额缓存，也不发送通知。主分支将这两项留空时执行原有的分组签到，其他分支必须指定单个账号。
+试跑只执行选定的 AnyRouter 账号，不读取或写入余额缓存，也不发送通知。若要补跑部分账号，清空这两个字段并填写 `retry_slots`，格式为原分组号和组内序号，例如 `1-3,2-2`。主分支将这三个字段留空时运行全部账号，其他分支必须指定试跑或补跑范围。
 
 ![运行结果](./assets/check-in.png)
 
 ## 执行时间
 
 - 云端定时任务按北京时间每天 08:23 启动一次 GitHub Actions。
+- 账号仍保存在原有三个 Secret（组大小为 4、4、3）。工作流会启动 11 个独立任务，逐个运行，每个任务签到前固定等待 30 秒。
 - 当天已签到或本次确认成功的账号会跳过后续重试。临时故障每隔 10 分钟重试一次，最多重试两次。登录被拒、人机验证和访问限制不自动重试。
 - 可以从 GitHub Actions 手动指定一个账号试跑。
 

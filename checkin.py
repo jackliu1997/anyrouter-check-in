@@ -518,7 +518,9 @@ async def check_in_accounts(accounts: list[AccountConfig], app_config: AppConfig
 	return results
 
 
-async def main(test_account: str | None = None):
+async def main(
+	test_account: str | None = None, *, account_index: int | None = None, expected_group_size: int | None = None
+):
 	"""主函数"""
 	if is_debug_enabled():
 		print('[INFO] DEBUG_MODE enabled')
@@ -561,6 +563,13 @@ async def main(test_account: str | None = None):
 			sys.exit(1)
 		result = await check_in_account(account, index, app_config)
 		sys.exit(0 if result.success else 1)
+
+	if account_index is not None or expected_group_size is not None:
+		if expected_group_size != len(accounts) or account_index is None or not 1 <= account_index <= len(accounts):
+			print('[FAILED] Account slot or group size does not match the current configuration')
+			sys.exit(1)
+		print(f'[INFO] Checking only account {account_index} of {expected_group_size} in this group')
+		accounts = [accounts[account_index - 1]]
 
 	print(f'[INFO] Found {len(accounts)} account configurations')
 
@@ -706,9 +715,17 @@ def run_main():
 	parser.add_argument(
 		'--test-account', help='Run only the account with this exact name; skip balance cache and notifications'
 	)
+	parser.add_argument('--account-index', type=int, help='Run only this 1-based position in the configured group')
+	parser.add_argument(
+		'--expected-group-size', type=int, help='Refuse to start if the configured group size has changed'
+	)
 	args = parser.parse_args()
+	if args.test_account is not None and (args.account_index is not None or args.expected_group_size is not None):
+		parser.error('--test-account cannot be combined with an account slot')
 	try:
-		asyncio.run(main(args.test_account))
+		asyncio.run(
+			main(args.test_account, account_index=args.account_index, expected_group_size=args.expected_group_size)
+		)
 	except KeyboardInterrupt:
 		print('\n[WARNING] Program interrupted by user')
 		sys.exit(1)

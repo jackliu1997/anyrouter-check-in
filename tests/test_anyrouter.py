@@ -139,6 +139,27 @@ async def test_single_account_requires_an_exact_unique_match(monkeypatch, name, 
 		assert run.call_args.args[0] is accounts[1]
 
 
+@pytest.mark.parametrize(
+	('index', 'expected_size', 'calls'), [(2, 3, 1), (2, 4, 0), (0, 3, 0), (4, 3, 0), (None, 3, 0)]
+)
+async def test_group_slot_never_runs_other_accounts(monkeypatch, index, expected_size, calls):
+	accounts = [AccountConfig(None, name=name) for name in ('first', 'chosen', 'last')]
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.setattr(checkin, 'load_accounts_config', lambda: accounts)
+	monkeypatch.setattr(checkin, 'load_balance_hash', lambda: None)
+	monkeypatch.setattr(checkin.notify, 'push_message', lambda *args, **kwargs: pytest.fail('Unexpected notification'))
+	run = AsyncMock(return_value=CheckinResult(True))
+	monkeypatch.setattr(checkin, 'check_in_account', run)
+
+	with pytest.raises(SystemExit) as exit_info:
+		await checkin.main(account_index=index, expected_group_size=expected_size)
+
+	assert exit_info.value.code == (0 if calls else 1)
+	assert run.await_count == calls
+	if calls:
+		assert run.call_args.args[0] is accounts[1]
+
+
 async def test_daily_retry_only_revisits_temporary_failures(monkeypatch):
 	accounts = [AccountConfig(None, name=name) for name in ('done', 'recovering', 'blocked', 'still down')]
 	calls = []

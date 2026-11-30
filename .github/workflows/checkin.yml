@@ -15,33 +15,44 @@ on:
         description: 单账号试跑的账号名称（必须完全匹配）
         required: false
         type: string
+      retry_slots:
+        description: 只补跑指定的组号-序号，例如 1-3,2-2
+        required: false
+        type: string
+
+concurrency:
+  group: anyrouter-checkin
+  cancel-in-progress: false
 
 jobs:
+  plan:
+    name: 生成签到任务
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+    - uses: actions/checkout@v6
+    - id: plan
+      env:
+        TEST_GROUP: ${{ inputs.test_group }}
+        TEST_ACCOUNT: ${{ inputs.test_account }}
+        RETRY_SLOTS: ${{ inputs.retry_slots }}
+      run: python3 scripts/checkin_matrix.py
+
   checkin:
-    name: 签到分组 ${{ matrix.group }}
+    name: 签到 ${{ matrix.slot }}
+    needs: plan
     runs-on: ubuntu-24.04
     environment: production
     strategy:
       fail-fast: false
-      matrix:
-        group: ${{ fromJSON(inputs.test_group == '1' && '[1]' || inputs.test_group == '2' && '[2]' || inputs.test_group == '3' && '[3]' || '[1,2,3]') }}
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       PYTHONIOENCODING: utf-8
       PYTHONUNBUFFERED: 1
-      DEBUG_MODE: ${{ inputs.debug && inputs.test_group == '' && 'true' || 'false' }}
+      DEBUG_MODE: ${{ inputs.debug && inputs.test_group == '' && inputs.retry_slots == '' && 'true' || 'false' }}
     steps:
-    - name: 校验单账号试跑参数
-      env:
-        TEST_GROUP: ${{ inputs.test_group }}
-        TEST_ACCOUNT: ${{ inputs.test_account }}
-      run: |
-        if [[ "$GITHUB_REF_NAME" != main || -n "$TEST_GROUP" || -n "$TEST_ACCOUNT" ]]; then
-          if [[ ! "$TEST_GROUP" =~ ^[123]$ || ! "$TEST_ACCOUNT" =~ [^[:space:]] ]]; then
-            echo "单账号试跑必须同时指定 1–3 中的分组和准确的账号名"
-            exit 1
-          fi
-        fi
-
     - uses: actions/checkout@v6
 
     - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
@@ -96,19 +107,16 @@ jobs:
       uses: actions/cache@v5
       with:
         path: balance_hash.txt
-        key: balance-hash-group-${{ matrix.group }}-${{ github.ref_name }}-${{ github.run_id }}
+        key: balance-hash-slot-${{ matrix.slot }}-${{ github.ref_name }}-${{ github.run_id }}
         restore-keys: |
-          balance-hash-group-${{ matrix.group }}-${{ github.ref_name }}-
-          balance-hash-group-${{ matrix.group }}-
+          balance-hash-slot-${{ matrix.slot }}-${{ github.ref_name }}-
 
     - name: 恢复浏览器 Profile 缓存
       if: inputs.test_group == ''
       uses: actions/cache@v5
       with:
         path: .browser_profiles
-        key: browser-profiles-${{ runner.os }}-group-${{ matrix.group }}-v1
-        restore-keys: |
-          browser-profiles-${{ runner.os }}-group-${{ matrix.group }}-
+        key: browser-profiles-${{ runner.os }}-slot-${{ matrix.slot }}-v1
 
     - name: 配置代理
       if: inputs.test_group == ''
@@ -119,13 +127,19 @@ jobs:
         PROXY_REQUIRED: false
       run: bash scripts/setup_mihomo_proxy.sh
 
-    - name: 执行签到（分组 ${{ matrix.group }}）
+    - name: 错开请求
+      if: inputs.test_group == ''
+      run: sleep 30
+
+    - name: 执行签到（${{ matrix.slot }}）
       if: inputs.test_group == ''
       env:
         DEBUG_MODE: ${{ env.DEBUG_MODE }}
         CHECKIN_HEADLESS: false
         CHECKIN_HUMANIZE: true
         CHECKIN_WAIT_TIMEOUT_MS: 120000
+        ACCOUNT_INDEX: ${{ matrix.index }}
+        GROUP_SIZE: ${{ matrix.size }}
         ANYROUTER_ACCOUNTS: ${{ secrets[format('ANYROUTER_ACCOUNTS_{0}', matrix.group)] }}
         PROVIDERS: ${{ secrets.PROVIDERS }}
         DINGDING_WEBHOOK: ${{ secrets.DINGDING_WEBHOOK }}
@@ -146,7 +160,7 @@ jobs:
         BARK_KEY: ${{ secrets.BARK_KEY }}
         BARK_SERVER: ${{ secrets.BARK_SERVER }}
       run: |
-        xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
+        xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run --frozen checkin.py --account-index "$ACCOUNT_INDEX" --expected-group-size "$GROUP_SIZE"
 
     - name: 单账号试跑
       if: inputs.test_group != ''
@@ -163,7 +177,7 @@ jobs:
         HTTPS_PROXY: ''
       uses: actions/upload-artifact@v4
       with:
-        name: checkin-screenshots-group-${{ matrix.group }}-${{ github.run_id }}
+        name: checkin-screenshots-slot-${{ matrix.slot }}-${{ github.run_id }}
         path: checkin_screenshots/
         if-no-files-found: warn
         include-hidden-files: true
@@ -177,9 +191,9 @@ jobs:
       if: always()
       run: |
         echo "签到任务执行完成"
-        echo "签到分组: ${{ matrix.group }}"
+        echo "签到任务: ${{ matrix.slot }}"
         echo "时间: $(date)"
         if [ "${DEBUG_MODE}" = "true" ] && [ -d checkin_screenshots ] && [ "$(ls -A checkin_screenshots 2>/dev/null)" ]; then
-          echo "调试截图已上传为 artifact: checkin-screenshots-group-${{ matrix.group }}-${{ github.run_id }}"
+          echo "调试截图已上传为 artifact: checkin-screenshots-slot-${{ matrix.slot }}-${{ github.run_id }}"
           ls -la checkin_screenshots/
         fi
